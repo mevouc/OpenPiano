@@ -234,14 +234,12 @@ def _normalize_keyboard_token(value: str) -> str | None:
     token = str(value or "").strip().lower()
     if not token:
         return None
-    if len(token) == 1 and token.isalnum():
+    if len(token) == 1 and token.isprintable() and not token.isspace():
         return token
-    if len(token) == 1 and token in SHIFTED_DIGIT_SYMBOLS:
-        return SHIFTED_DIGIT_SYMBOLS[token]
     if token in KEYNAME_TO_CHAR:
         mapped = KEYNAME_TO_CHAR[token]
-        if mapped in SHIFTED_DIGIT_SYMBOLS:
-            return SHIFTED_DIGIT_SYMBOLS[mapped]
+        if len(mapped) == 1 and mapped.isprintable() and not mapped.isspace():
+            return mapped
     return None
 
 
@@ -414,28 +412,31 @@ def is_black_key(midi_note: int) -> bool:
 def binding_to_label(binding: Binding) -> str:
     source, token, ctrl, shift, alt = binding
     if source == "keyboard" and shift and not ctrl and not alt:
-        if token in BASE_DIGIT_TO_SHIFTED_SYMBOL:
-            return BASE_DIGIT_TO_SHIFTED_SYMBOL[token]
+        if token.isdigit():
+            shifted = _shifted_label_for_token(token)
+            if shifted is not None:
+                return shifted
         if token.isalpha():
             return _display_upper_letter(token)
 
     parts: list[str] = []
     if ctrl:
         parts.append("C")
-    shift_symbol_short = source == "keyboard" and token in BASE_DIGIT_TO_SHIFTED_SYMBOL and shift and not ctrl and not alt
-    if shift and not shift_symbol_short:
+    shift_digit_short = source == "keyboard" and token.isdigit() and shift and not ctrl and not alt
+    if shift and not shift_digit_short:
         parts.append("S")
     if alt:
         parts.append("A")
 
     if source == "mouse":
         base = _DISPLAY_KEY_NAMES.get(token, token.upper())
-    elif shift_symbol_short:
-        base = BASE_DIGIT_TO_SHIFTED_SYMBOL[token]
+    elif shift_digit_short:
+        shifted = _shifted_label_for_token(token)
+        base = shifted if shifted is not None else token
     elif token.isalpha():
         base = token.lower() if token.isascii() else token
     else:
-        base = token.upper()
+        base = token.upper() if token.isascii() else token
 
     if not parts:
         return base
@@ -450,14 +451,16 @@ def binding_to_label(binding: Binding) -> str:
 def binding_to_inline_label(binding: Binding) -> str:
     source, token, ctrl, shift, alt = binding
     if source == "keyboard":
-        if token in BASE_DIGIT_TO_SHIFTED_SYMBOL and shift and not ctrl and not alt:
-            return BASE_DIGIT_TO_SHIFTED_SYMBOL[token]
+        if token.isdigit() and shift and not ctrl and not alt:
+            shifted = _shifted_label_for_token(token)
+            if shifted is not None:
+                return shifted
         if token.isalpha():
             if not ctrl and not shift and not alt:
                 return token.lower() if token.isascii() else token
             base = _display_upper_letter(token) if shift else (token.upper() if token.isascii() else token)
         else:
-            base = token.upper()
+            base = token.upper() if token.isascii() else token
     else:
         base = _DISPLAY_KEY_NAMES_VERBOSE.get(token, token.upper())
 
@@ -634,12 +637,30 @@ def _normalize_layout_token_for_remap(value: str) -> str | None:
     if len(text) != 1:
         return None
     token = text.lower()
-    if token.isalnum():
+    if token.isprintable() and not token.isspace():
         return token
     return None
 
 
-def _localized_label_for_scancode(scan_code: int, *, fallback: str) -> str:
+def _shifted_label_for_token(token: str) -> str | None:
+    scan = _TOKEN_TO_QWERTY_SCANCODE.get(token)
+    if scan is None:
+        scan = _layout_token_to_scancode(token)
+    if scan is None:
+        return None
+    label = _localized_label_for_scancode(scan, fallback=token, shifted=True)
+    return label if label != token else None
+
+
+def _layout_token_to_scancode(token: str) -> int | None:
+    for scan, qwerty_token in _QWERTY_SCANCODE_TO_TOKEN.items():
+        localized = _localized_label_for_scancode(scan, fallback=qwerty_token)
+        if localized.lower() == token.lower():
+            return scan
+    return None
+
+
+def _localized_label_for_scancode(scan_code: int, *, fallback: str, shifted: bool = False) -> str:
     scan = int(scan_code) & 0xFF
     fallback_text = str(fallback or "").strip() or "?"
     if scan <= 0:
@@ -675,6 +696,8 @@ def _localized_label_for_scancode(scan_code: int, *, fallback: str) -> str:
             return fallback_text
 
         state = (ctypes.c_ubyte * 256)()
+        if shifted:
+            state[0x10] = 0x80  # VK_SHIFT
         buf = ctypes.create_unicode_buffer(8)
         written = int(to_unicode(vk, scan, state, buf, len(buf), 0, hkl))
         if written <= 0:
